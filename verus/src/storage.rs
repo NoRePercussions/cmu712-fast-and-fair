@@ -1,16 +1,15 @@
-//! Trusted persistence boundary: aligned atomic word access and a completed
-//! flush after EACH store. Native construction requires a live, exclusive,
-//! caller-owned PM mapping and a callback that truly reaches persistence.
-//! Mock storage is a crash-injection simulator, not physical persistent RAM.
+//! Trusted TSO atomic stores and aligned 64-byte persistence primitives.
 use vstd::prelude::*;
 use super::durability::Image;
 #[cfg(verus_keep_ghost)]
-use super::durability::{well_formed, set_key, set_value};
+use super::durability::{Store, well_formed, set_key, set_value,
+    record_line, same_outside_line, power_crash};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[repr(C, align(16))]
 pub struct Record { pub key: AtomicU64, pub value: AtomicU64 }
 const MAGIC: u64 = 0x464153545f4e4f44;
+const CACHE_LINE: usize = 64;
 pub type PersistFn = unsafe fn(*const u8, usize);
 verus! { pub enum RegionError { InvalidRegion, InvalidHeader } }
 impl std::fmt::Debug for RegionError {
@@ -20,7 +19,7 @@ impl std::fmt::Debug for RegionError {
 }
 verus! { #[verifier::external_body] pub struct Persistence { callback: PersistFn } }
 impl Persistence {
-    /// Caller guarantees that callback completes persistence for the range.
+    /// The callback must complete persistence of the aligned 64-byte line.
     pub unsafe fn new(callback: PersistFn) -> Self { Self { callback } }
     #[cfg(target_arch = "x86_64")]
     pub fn x86_pmem() -> Self {
@@ -93,15 +92,15 @@ impl Storage {
     {
         let slots = match capacity.checked_add(1) { Some(n) => n, None => return Err(RegionError::InvalidRegion) };
         let need = match region_bytes(slots) { Some(n) => n, None => return Err(RegionError::InvalidRegion) };
-        if base.is_null() || (base as usize) % 64 != 0 || need > bytes || leftmost == 0 {
+        if base.is_null() || (base as usize) % CACHE_LINE != 0 || need > bytes || leftmost == 0 {
             return Err(RegionError::InvalidRegion);
         }
         unsafe {
             // Invalidate first; a valid header is committed only after all
             // immutable metadata, records, and the end sentinel are durable.
             write_persistent(base,0,0,&persistence);
-            for offset in (8..64).step_by(8) { write_persistent(base,offset,0,&persistence); }
-            for offset in (64..need).step_by(16) {
+            for offset in (8..CACHE_LINE).step_by(8) { write_persistent(base,offset,0,&persistence); }
+            for offset in (CACHE_LINE..need).step_by(16) {
                 write_persistent(base,offset,u64::MAX,&persistence);
                 write_persistent(base,offset+8,0,&persistence);
             }
@@ -121,7 +120,7 @@ impl Storage {
         -> (out: Result<Self,RegionError>)
         ensures match out { Ok(region) => region.inv() && region.epoch() == 0, Err(_) => true },
     {
-        if base.is_null() || (base as usize) % 64 != 0 || bytes < 64 {
+        if base.is_null() || (base as usize) % CACHE_LINE != 0 || bytes < CACHE_LINE {
             return Err(RegionError::InvalidRegion);
         }
         let magic = unsafe { (&*(base as *const AtomicU64)).load(Ordering::SeqCst) };
@@ -181,22 +180,57 @@ impl Storage {
         requires self.inv(), i < self@.keys.len(),
         ensures value == self@.ptrs[i as int + 1],
     { self.load(i, false) }
-    // Crash inside either primitive can preserve only its before or after
-    // image: one aligned 8-byte word is pending and ALL older stores flushed.
-    // On return its after image is fully durable. This is the hardware TCB,
-    // not an assumption that an entire FAST operation is failure atomic.
+    // The PoWER durable view is a prophecy. A flush confirms the branch
+    // that keeps the store when execution proceeds past the flush.
     #[verifier::external_body]
-    pub fn write_key(&mut self, i: usize, value: u64)
+    pub(crate) fn write_key(&mut self, i: usize, value: u64, Ghost(permitted): Ghost<Set<Image>>)
         requires old(self).inv(), i < old(self)@.keys.len(),
-        ensures self.inv(), self.id() == old(self).id(), self.epoch() == old(self).epoch(),
-            self@ == set_key(old(self)@,i as int,value as int),
+            forall |s: Image| #[trigger] permitted.contains(s) ==>
+                well_formed(s),
+            forall |s: Image| power_crash(Store {
+                before: old(self)@, after: set_key(old(self)@, i as int, value as int),
+                index: i as int, key: true, value: value as int,
+            }, s) ==> #[trigger] permitted.contains(s),
+        ensures self.id() == old(self).id(), self.epoch() == old(self).epoch(),
+            self@ == set_key(old(self)@, i as int, value as int),
+            well_formed(self@), permitted.contains(self.durable_view()),
+            power_crash(Store {
+                before: old(self)@, after: self@, index: i as int, key: true, value: value as int,
+            }, self.durable_view()),
     { self.store(i, true, value); }
+
     #[verifier::external_body]
-    pub fn write_value(&mut self, i: usize, value: u64)
+    pub(crate) fn write_value(&mut self, i: usize, value: u64, Ghost(permitted): Ghost<Set<Image>>)
         requires old(self).inv(), i < old(self)@.keys.len(),
-        ensures self.inv(), self.id() == old(self).id(), self.epoch() == old(self).epoch(),
-            self@ == set_value(old(self)@,i as int,value as int),
+            forall |s: Image| #[trigger] permitted.contains(s) ==>
+                well_formed(s),
+            forall |s: Image| power_crash(Store {
+                before: old(self)@, after: set_value(old(self)@, i as int, value as int),
+                index: i as int, key: false, value: value as int,
+            }, s) ==> #[trigger] permitted.contains(s),
+        ensures self.id() == old(self).id(), self.epoch() == old(self).epoch(),
+            self@ == set_value(old(self)@, i as int, value as int),
+            well_formed(self@), permitted.contains(self.durable_view()),
+            power_crash(Store {
+                before: old(self)@, after: self@, index: i as int, key: false, value: value as int,
+            }, self.durable_view()),
     { self.store(i, false, value); }
+
+    #[verifier::external_body]
+    pub(crate) fn flush_record(&mut self, i: usize)
+        requires well_formed(old(self)@), i < old(self)@.keys.len(),
+            same_outside_line(old(self).durable_view(), old(self)@, record_line(i as int)),
+        ensures self.inv(), self@ == old(self)@, self.durable_view() == old(self).durable_view(),
+            self.id() == old(self).id(), self.epoch() == old(self).epoch(),
+    {
+        if i >= self.slots { std::process::abort(); }
+        if let Backend::Native { base, persistence } = &self.backend {
+            unsafe {
+                let offset = CACHE_LINE + 16 * i;
+                (persistence.callback)((*base).add(offset & !(CACHE_LINE - 1)), CACHE_LINE);
+            }
+        }
+    }
 }
 }
 
@@ -211,7 +245,7 @@ impl Storage {
                 else { records[i].value.load(Ordering::SeqCst) }
             }
             Backend::Native { base, .. } => unsafe {
-                let offset = 64 + 16 * i + if key { 0 } else { 8 };
+                let offset = CACHE_LINE + 16 * i + if key { 0 } else { 8 };
                 (&*((*base).add(offset) as *const AtomicU64)).load(Ordering::SeqCst)
             },
         }
@@ -224,10 +258,9 @@ impl Storage {
                 if key { records[i].key.store(value, Ordering::SeqCst); }
                 else { records[i].value.store(value, Ordering::SeqCst); }
             }
-            Backend::Native { base, persistence } => unsafe {
-                let address = (*base).add(64 + 16 * i + if key { 0 } else { 8 });
+            Backend::Native { base, .. } => unsafe {
+                let address = (*base).add(CACHE_LINE + 16 * i + if key { 0 } else { 8 });
                 (&*(address as *const AtomicU64)).store(value, Ordering::SeqCst);
-                (persistence.callback)(address, 8);
             },
         }
         self.writes = self.writes.saturating_add(1);
@@ -243,13 +276,13 @@ impl Storage {
 }
 
 fn region_bytes(slots: usize) -> Option<usize> {
-    slots.checked_mul(16).and_then(|n| n.checked_add(64))
-        .and_then(|n| n.checked_add(63)).map(|n| n & !63)
+    slots.checked_mul(16).and_then(|n| n.checked_add(CACHE_LINE))
+        .and_then(|n| n.checked_add(CACHE_LINE - 1)).map(|n| n & !(CACHE_LINE - 1))
 }
 unsafe fn write_persistent(base: *mut u8, offset: usize, value: u64, persistence: &Persistence) {
     unsafe {
         let p = base.add(offset);
         (&*(p as *const AtomicU64)).store(value, Ordering::SeqCst);
-        (persistence.callback)(p,8);
+        (persistence.callback)(base.add(offset & !(CACHE_LINE - 1)), CACHE_LINE);
     }
 }

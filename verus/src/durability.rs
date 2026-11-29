@@ -1,4 +1,4 @@
-//! Single-node word-store and crash interpretation. Hardware primitives are
+//! Single-node FAST traces and their PoWER crash interpretation. Hardware primitives are
 //! specified in storage.rs; the FAST algorithms themselves are verified.
 use vstd::prelude::*;
 use super::shift;
@@ -69,6 +69,57 @@ pub open spec fn event_valid(e: Store) -> bool {
     &&& e.after == if e.key { set_key(e.before,e.index,e.value) }
         else { set_value(e.before,e.index,e.value) }
 }
+// The header occupies line zero. Each remaining 64-byte line holds four
+// 16-byte records, including both words of each record.
+pub open spec fn record_line(i: int) -> int { 1 + i / 4 }
+
+pub open spec fn same_outside_line(a: Image, b: Image, line: int) -> bool {
+    &&& a.keys.len() == b.keys.len()
+    &&& a.ptrs.len() == b.ptrs.len()
+    &&& a.ptrs[0] == b.ptrs[0]
+    &&& forall |i: int| 0 <= i < a.keys.len() && record_line(i) != line ==>
+        (#[trigger] a.keys[i]) == b.keys[i] && a.ptrs[i + 1] == b.ptrs[i + 1]
+}
+
+pub open spec fn line_image(before: Image, readable: Image, line: int) -> Image {
+    Image {
+        keys: Seq::new(before.keys.len(), |i: int|
+            if record_line(i) == line { readable.keys[i] } else { before.keys[i] }),
+        ptrs: Seq::new(before.ptrs.len(), |i: int|
+            if i > 0 && record_line(i - 1) == line { readable.ptrs[i] } else { before.ptrs[i] }),
+    }
+}
+
+// A TSO cache line can persist its previous version or the version after
+// the store becomes visible. A writeback copies the whole line.
+pub open spec fn power_crash(e: Store, image: Image) -> bool {
+    image == e.before || image == line_image(e.before, e.after, record_line(e.index))
+}
+
+pub proof fn power_line_store(e: Store)
+    requires event_valid(e),
+    ensures
+        same_outside_line(e.before, e.after, record_line(e.index)),
+        line_image(e.before, e.after, record_line(e.index)) == e.after,
+{
+    let line = record_line(e.index);
+    assert forall |i: int| 0 <= i < e.before.keys.len() && record_line(i) != line implies
+        (#[trigger] e.before.keys[i]) == e.after.keys[i]
+            && e.before.ptrs[i + 1] == e.after.ptrs[i + 1] by {
+        assert(i != e.index);
+    }
+    let written = line_image(e.before, e.after, line);
+    assert(written.keys =~= e.after.keys);
+    assert(written.ptrs =~= e.after.ptrs) by {
+        assert forall |i: int| 0 <= i < written.ptrs.len() implies
+            written.ptrs[i] == e.after.ptrs[i] by {
+            if i > 0 && record_line(i - 1) != line {
+                assert(e.before.keys[i - 1] == e.after.keys[i - 1]);
+            }
+        }
+    }
+}
+
 pub open spec fn preserves(h: Seq<Store>, start: int, value: Seq<(int,int)>) -> bool {
     0 <= start <= h.len() && forall |i: int| start <= i < h.len() ==> {
         &&& observe((#[trigger] h[i]).before) == value
@@ -84,6 +135,27 @@ pub open spec fn old_or_new(h: Seq<Store>, start: int,
         &&& (observe(h[i].after) == old || observe(h[i].after) == new)
     }
 }
+pub open spec fn power_crash_safe(h: Seq<Store>, start: int,
+    old: Seq<(int,int)>, new: Seq<(int,int)>) -> bool {
+    forall |at: int, image: Image| start <= at < h.len()
+        && #[trigger] power_crash(h[at], image)
+        ==> super::recoverable_image(image) && (observe(image) == old || observe(image) == new)
+}
+
+/// Refine the FAST store trace to the crash images admitted by PoWER.
+pub proof fn prove_power_crash_safe(h: Seq<Store>, start: int,
+    old: Seq<(int,int)>, new: Seq<(int,int)>)
+    requires old_or_new(h, start, old, new), super::sorted(old), super::sorted(new),
+    ensures power_crash_safe(h, start, old, new),
+{
+    assert forall |at: int, image: Image| start <= at < h.len()
+        && #[trigger] power_crash(h[at], image)
+        implies super::recoverable_image(image)
+            && (observe(image) == old || observe(image) == new) by {
+        power_line_store(h[at]);
+    }
+}
+
 pub proof fn active_view(s: Image, n: int)
     requires active(s,n),
     ensures observe(s) == shift::visible(s.keys.take(n),s.ptrs.take(n+1)),
