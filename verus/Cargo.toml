@@ -1,0 +1,16 @@
+[package]
+name = "fast-and-fair"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+vstd = { git = "https://github.com/verus-lang/verus", rev = "a71d271765344ed821f563895c69ff4775718a85" }
+builtin = { git = "https://github.com/verus-lang/verus", rev = "a71d271765344ed821f563895c69ff4775718a85" }
+builtin_macros = { git = "https://github.com/verus-lang/verus", rev = "a71d271765344ed821f563895c69ff4775718a85" }
+
+[package.metadata.verus]
+verify = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)'] }

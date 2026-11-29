@@ -2,17 +2,17 @@
 //! Native PM primitives are isolated in storage.rs. The mock is a simulator.
 //! Each store completes a persistence barrier; concurrent use is not claimed.
 use vstd::prelude::*;
-#[path = "../proofs/durability.rs"]
+#[path = "durability.rs"]
 pub mod durability;
 #[path = "storage.rs"]
 pub mod storage;
 pub use storage::Record;
 use storage::Storage;
 use durability::{Image, Store};
-#[path = "../proofs/shift.rs"]
+#[path = "shift.rs"]
 pub mod shift;
 
-#[path = "../proofs/search_over_delete.rs"]
+#[path = "search_over_delete.rs"]
 pub mod search_over_delete;
 pub use search_over_delete::insert as search_over_insert;
 #[path = "spec.rs"]
