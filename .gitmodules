@@ -1,0 +1,3 @@
+[submodule "rocq/fast-node/perennial"]
+	path = rocq/fast-node/perennial
+	url = https://github.com/mit-pdos/perennial.git
