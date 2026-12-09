@@ -1,0 +1,92 @@
+=================== test_gcc
+Thread 2 "writer" hit Breakpoint 2, writer_ready () at /home/claude/repro/search_inserts/test.cpp:29
+29	extern "C" __attribute__((noinline)) void writer_ready() { asm volatile(""); }
+Thread 3 "reader" hit Breakpoint 1, reader_ready () at /home/claude/repro/search_inserts/test.cpp:27
+27	extern "C" __attribute__((noinline)) void reader_ready() { asm volatile(""); }
+== both threads ready; scheduler locking on
+  R1: first node-pointer load for line 779: 0x0000555555557280 <+246>:	mov    (%rax),%rax
+    initial leaf:                      0:(10,110)  1:(20,120)  2:(30,130)  3:(9223372036854775807,0)  4:(9223372036854775807,0)  5:(9223372036854775807,0)
+Thread 2 "writer" hit Breakpoint 3, page::insert_key (this=0x55555556d300, key=25, ptr=0x22b <error: Cannot access memory at address 0x22b>, num_entries=0x7ffff77fedf8, flush=true, update_last_index=true) at /home/claude/repro/FAST_FAIR/concurrent/src/btree.h:542
+542	          records[i + 1].ptr = ptr;
+W1 writer stopped in page::insert_key (/home/claude/repro/FAST_FAIR/concurrent/src/btree.h:542)
+    Insert(25) before commit:          0:(10,110)  1:(20,120)  2:(25,120)  3:(30,130)  4:(9223372036854775807,0)  5:(9223372036854775807,0)
+Thread 3 "reader" hit Breakpoint 5, page::linear_search (this=0x55555556d300, key=30) at /home/claude/repro/FAST_FAIR/concurrent/src/btree.h:779
+779	              if (records[i - 1].ptr != (t = records[i].ptr)) {
+R1 reader stopped in page::linear_search (/home/claude/repro/FAST_FAIR/concurrent/src/btree.h:779)
+    reader is at slot 3 (key 30), after the first pointer load of the validity check
+Thread 2 "writer" hit Breakpoint 4, page::insert_key (this=0x55555556d300, key=5, ptr=0x22c <error: Cannot access memory at address 0x22c>, num_entries=0x7ffff77fedf8, flush=true, update_last_index=true) at /home/claude/repro/FAST_FAIR/concurrent/src/btree.h:523
+523	          records[i + 1].key = records[i].key;
+W2 writer stopped in page::insert_key (/home/claude/repro/FAST_FAIR/concurrent/src/btree.h:523)
+    Insert(5) mid-shift:               0:(10,110)  1:(20,120)  2:(25,555)  3:(30,555)  4:(30,130)  5:(9223372036854775807,0)
+Thread 3 "reader" hit Breakpoint 6, reader_done () at /home/claude/repro/search_inserts/test.cpp:28
+28	extern "C" __attribute__((noinline)) void reader_done() { asm volatile(""); }
+R  reader stopped in reader_done (/home/claude/repro/search_inserts/test.cpp:28)
+    btree_search(30) returned 555
+btree_search(30) returned 555 (expected 130)
+  after both inserts: btree_search(5) = 556
+  after both inserts: btree_search(10) = 110
+  after both inserts: btree_search(20) = 120
+  after both inserts: btree_search(25) = 555
+  after both inserts: btree_search(30) = 130
+BUG REPRODUCED: btree_search(30) returned the value of key 25
+=================== test_clang
+Thread 2 "writer" hit Breakpoint 2, writer_ready () at /home/claude/repro/search_inserts/test.cpp:29
+29	extern "C" __attribute__((noinline)) void writer_ready() { asm volatile(""); }
+Thread 3 "reader" hit Breakpoint 1, reader_ready () at /home/claude/repro/search_inserts/test.cpp:27
+27	extern "C" __attribute__((noinline)) void reader_ready() { asm volatile(""); }
+== both threads ready; scheduler locking on
+  R1: first node-pointer load for line 779: 0x0000555555556026 <+278>:	mov    0x8(%rax),%rax
+    initial leaf:                      0:(10,110)  1:(20,120)  2:(30,130)  3:(9223372036854775807,0)  4:(9223372036854775807,0)  5:(9223372036854775807,0)
+Thread 2 "writer" hit Breakpoint 3, page::insert_key (this=0x55555556d300, key=25, ptr=0x22b <error: Cannot access memory at address 0x22b>, num_entries=0x7ffff77fee18, flush=true, update_last_index=true) at /home/claude/repro/FAST_FAIR/concurrent/src/btree.h:542
+542	          records[i + 1].ptr = ptr;
+W1 writer stopped in page::insert_key (/home/claude/repro/FAST_FAIR/concurrent/src/btree.h:542)
+    Insert(25) before commit:          0:(10,110)  1:(20,120)  2:(25,120)  3:(30,130)  4:(9223372036854775807,0)  5:(9223372036854775807,0)
+Thread 3 "reader" hit Breakpoint 5, 0x000055555555602a in page::linear_search (this=0x55555556d300, key=30) at /home/claude/repro/FAST_FAIR/concurrent/src/btree.h:779
+779	              if (records[i - 1].ptr != (t = records[i].ptr)) {
+R1 reader stopped in page::linear_search (/home/claude/repro/FAST_FAIR/concurrent/src/btree.h:779)
+    reader is at slot 3 (key 30), after the first pointer load of the validity check
+Thread 2 "writer" hit Breakpoint 4, page::insert_key (this=0x55555556d300, key=5, ptr=0x22c <error: Cannot access memory at address 0x22c>, num_entries=0x7ffff77fee18, flush=true, update_last_index=true) at /home/claude/repro/FAST_FAIR/concurrent/src/btree.h:523
+523	          records[i + 1].key = records[i].key;
+W2 writer stopped in page::insert_key (/home/claude/repro/FAST_FAIR/concurrent/src/btree.h:523)
+    Insert(5) mid-shift:               0:(10,110)  1:(20,120)  2:(25,555)  3:(30,555)  4:(30,130)  5:(9223372036854775807,0)
+Thread 3 "reader" hit Breakpoint 6, reader_done () at /home/claude/repro/search_inserts/test.cpp:28
+28	extern "C" __attribute__((noinline)) void reader_done() { asm volatile(""); }
+R  reader stopped in reader_done (/home/claude/repro/search_inserts/test.cpp:28)
+    btree_search(30) returned 555
+btree_search(30) returned 555 (expected 130)
+  after both inserts: btree_search(5) = 556
+  after both inserts: btree_search(10) = 110
+  after both inserts: btree_search(20) = 120
+  after both inserts: btree_search(25) = 555
+  after both inserts: btree_search(30) = 130
+BUG REPRODUCED: btree_search(30) returned the value of key 25
+=================== test_fixed
+Thread 2 "writer" hit Breakpoint 2, writer_ready () at /home/claude/repro/search_inserts/test.cpp:29
+29	extern "C" __attribute__((noinline)) void writer_ready() { asm volatile(""); }
+Thread 3 "reader" hit Breakpoint 1, reader_ready () at /home/claude/repro/search_inserts/test.cpp:27
+27	extern "C" __attribute__((noinline)) void reader_ready() { asm volatile(""); }
+== both threads ready; scheduler locking on
+  R1: first node-pointer load for line 779: 0x000055555555727d <+243>:	mov    (%rax),%rax
+    initial leaf:                      0:(10,110)  1:(20,120)  2:(30,130)  3:(9223372036854775807,0)  4:(9223372036854775807,0)  5:(9223372036854775807,0)
+Thread 2 "writer" hit Breakpoint 3, page::insert_key (this=0x55555556d300, key=25, ptr=0x22b <error: Cannot access memory at address 0x22b>, num_entries=0x7ffff77fedf8, flush=true, update_last_index=true) at /tmp/tmp.7MGgu5pz5F/fixed/btree.h:542
+542	          records[i + 1].ptr = ptr;
+W1 writer stopped in page::insert_key (/tmp/tmp.7MGgu5pz5F/fixed/btree.h:542)
+    Insert(25) before commit:          0:(10,110)  1:(20,120)  2:(25,120)  3:(30,130)  4:(9223372036854775807,0)  5:(9223372036854775807,0)
+Thread 3 "reader" hit Breakpoint 5, 0x0000555555557280 in page::linear_search (this=0x55555556d300, key=30) at /tmp/tmp.7MGgu5pz5F/fixed/btree.h:779
+779	              t = records[i].ptr; if (records[i - 1].ptr != t) {  // own pointer first
+R1 reader stopped in page::linear_search (/tmp/tmp.7MGgu5pz5F/fixed/btree.h:779)
+    reader is at slot 3 (key 30), after the first pointer load of the validity check
+Thread 2 "writer" hit Breakpoint 4, page::insert_key (this=0x55555556d300, key=5, ptr=0x22c <error: Cannot access memory at address 0x22c>, num_entries=0x7ffff77fedf8, flush=true, update_last_index=true) at /tmp/tmp.7MGgu5pz5F/fixed/btree.h:523
+523	          records[i + 1].key = records[i].key;
+W2 writer stopped in page::insert_key (/tmp/tmp.7MGgu5pz5F/fixed/btree.h:523)
+    Insert(5) mid-shift:               0:(10,110)  1:(20,120)  2:(25,555)  3:(30,555)  4:(30,130)  5:(9223372036854775807,0)
+Thread 3 "reader" hit Breakpoint 6, reader_done () at /home/claude/repro/search_inserts/test.cpp:28
+28	extern "C" __attribute__((noinline)) void reader_done() { asm volatile(""); }
+R  reader stopped in reader_done (/home/claude/repro/search_inserts/test.cpp:28)
+    btree_search(30) returned 130
+btree_search(30) returned 130 (expected 130)
+  after both inserts: btree_search(5) = 556
+  after both inserts: btree_search(10) = 110
+  after both inserts: btree_search(20) = 120
+  after both inserts: btree_search(25) = 555
+  after both inserts: btree_search(30) = 130
