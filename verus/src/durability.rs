@@ -90,31 +90,39 @@ pub open spec fn line_image(before: Image, readable: Image, line: int) -> Image 
     }
 }
 
-// A TSO cache line can persist its previous version or the version after
-// the store becomes visible. A writeback copies the whole line.
-pub open spec fn power_crash(e: Store, image: Image) -> bool {
-    image == e.before || image == line_image(e.before, e.after, record_line(e.index))
+pub open spec fn store_event(before: Image, i: int, key: bool, value: int) -> Store {
+    Store { before, index: i, key, value,
+        after: if key { set_key(before, i, value) } else { set_value(before, i, value) },
+    }
 }
 
-pub proof fn power_line_store(e: Store)
-    requires event_valid(e),
-    ensures
-        same_outside_line(e.before, e.after, record_line(e.index)),
-        line_image(e.before, e.after, record_line(e.index)) == e.after,
+// TSO orders the visible stores. A line writeback can advance persistence
+// to that visible version, while leaving the other lines unchanged.
+pub open spec fn power_crash(durable: Image, e: Store, image: Image) -> bool {
+    image == durable || image == line_image(durable, e.after, record_line(e.index))
+}
+
+pub proof fn power_line_store(durable: Image, e: Store)
+    requires event_valid(e), same_outside_line(durable, e.before, record_line(e.index)),
+    ensures line_image(durable, e.after, record_line(e.index)) == e.after,
 {
     let line = record_line(e.index);
-    assert forall |i: int| 0 <= i < e.before.keys.len() && record_line(i) != line implies
-        (#[trigger] e.before.keys[i]) == e.after.keys[i]
-            && e.before.ptrs[i + 1] == e.after.ptrs[i + 1] by {
-        assert(i != e.index);
+    let written = line_image(durable, e.after, line);
+    assert(written.keys =~= e.after.keys) by {
+        assert forall |i: int| 0 <= i < written.keys.len() implies
+            written.keys[i] == e.after.keys[i] by {
+            if record_line(i) != line {
+                assert(i != e.index);
+                assert(durable.keys[i] == e.before.keys[i]);
+            }
+        }
     }
-    let written = line_image(e.before, e.after, line);
-    assert(written.keys =~= e.after.keys);
     assert(written.ptrs =~= e.after.ptrs) by {
         assert forall |i: int| 0 <= i < written.ptrs.len() implies
             written.ptrs[i] == e.after.ptrs[i] by {
             if i > 0 && record_line(i - 1) != line {
-                assert(e.before.keys[i - 1] == e.after.keys[i - 1]);
+                assert(i - 1 != e.index);
+                assert(durable.keys[i - 1] == e.before.keys[i - 1]);
             }
         }
     }
@@ -135,24 +143,31 @@ pub open spec fn old_or_new(h: Seq<Store>, start: int,
         &&& (observe(h[i].after) == old || observe(h[i].after) == new)
     }
 }
-pub open spec fn power_crash_safe(h: Seq<Store>, start: int,
+// With one dirty line, each writeback installs a visible trace prefix.
+// The earlier prefix can remain durable across arbitrarily many stores.
+pub open spec fn prefix_image(initial: Image, h: Seq<Store>, start: int, image: Image) -> bool {
+    image == initial || exists |at: int| start <= at < h.len() && (#[trigger] h[at]).after == image
+}
+
+pub open spec fn power_crash_safe(initial: Image, h: Seq<Store>, start: int,
     old: Seq<(int,int)>, new: Seq<(int,int)>) -> bool {
-    forall |at: int, image: Image| start <= at < h.len()
-        && #[trigger] power_crash(h[at], image)
+    forall |image: Image| #[trigger] prefix_image(initial, h, start, image)
         ==> super::recoverable_image(image) && (observe(image) == old || observe(image) == new)
 }
 
-/// Refine the FAST store trace to the crash images admitted by PoWER.
-pub proof fn prove_power_crash_safe(h: Seq<Store>, start: int,
+pub proof fn prove_power_crash_safe(initial: Image, h: Seq<Store>, start: int,
     old: Seq<(int,int)>, new: Seq<(int,int)>)
     requires old_or_new(h, start, old, new), super::sorted(old), super::sorted(new),
-    ensures power_crash_safe(h, start, old, new),
+        super::recoverable_image(initial), observe(initial) == old,
+    ensures power_crash_safe(initial, h, start, old, new),
 {
-    assert forall |at: int, image: Image| start <= at < h.len()
-        && #[trigger] power_crash(h[at], image)
+    assert forall |image: Image| #[trigger] prefix_image(initial, h, start, image)
         implies super::recoverable_image(image)
             && (observe(image) == old || observe(image) == new) by {
-        power_line_store(h[at]);
+        if image != initial {
+            let at = choose |at: int| start <= at < h.len() && h[at].after == image;
+            assert(event_valid(h[at]));
+        }
     }
 }
 

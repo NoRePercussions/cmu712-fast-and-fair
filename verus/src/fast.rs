@@ -50,6 +50,7 @@ impl FastNode {
     }
     pub open spec fn normalized(&self) -> bool {
         &&& self.shaped()
+        &&& self.storage.clean()
         &&& self.epoch == self.storage.epoch()
         &&& null_keys(self.image())
         &&& padding_keys(self.image(),self.count as int)
@@ -61,15 +62,16 @@ impl FastNode {
 
     /// A normal image or one interrupted duplicate-pointer shift.
     pub open spec fn recoverable(&self) -> bool {
-        self.storage_inv() && recoverable_image(self.image())
+        self.storage_inv() && self.storage.clean() && recoverable_image(self.image())
     }
 
     /// Rebuild volatile metadata and remove the interrupted shift's masked slot.
+    #[verifier::rlimit(80)]
     pub fn recover(&mut self)
         requires old(self).recoverable(),
         ensures durability::extends(old(self).history@,old(self).image(),self.history@,self.image()),
             durability::old_or_new(self.history@,old(self).history@.len() as int,old(self).observed(),old(self).observed()),
-            durability::power_crash_safe(self.history@,old(self).history@.len() as int,old(self).observed(),old(self).observed()),
+            durability::power_crash_safe(old(self).image(),self.history@,old(self).history@.len() as int,old(self).observed(),old(self).observed()),
             self.normalized(), self.is_sorted(), self.epoch == 0, self.storage.epoch() == 0,
             self.model() == old(self).observed(),
     {
@@ -190,14 +192,16 @@ impl FastNode {
                 assert(j >= count);
             }
             self.image_at_count();
-            durability::prove_power_crash_safe(self.history@, h0.len() as int, original, original);
+            durability::prove_power_crash_safe(initial, self.history@, h0.len() as int, original, original);
         }
+        self.storage.flush_pending();
+        proof { self.image_at_count(); }
     }
 
     pub proof fn image_at_count(&self)
         requires self.shaped(),
         ensures durability::active(self.image(), self.count as int),
-            self.observed() == self.model(), self.durable_model() == self.model(),
+            self.observed() == self.model(), self.storage.clean() ==> self.durable_model() == self.model(),
     {
         assert(self.ptrs()[self.count as int + 1] == self.values()[self.count as int]);
         assert forall |i: int| 0 <= i <= self.count implies #[trigger] self.ptrs()[i] != 0 by {
@@ -232,7 +236,7 @@ impl FastNode {
         ensures history_motion(self.history@,old(self).history@.len() as int,true,key as int),
             durability::extends(old(self).history@,old(self).image(),self.history@,self.image()),
             durability::old_or_new(self.history@,old(self).history@.len() as int,old(self).model(),self.model()),
-            durability::power_crash_safe(self.history@,old(self).history@.len() as int,old(self).model(),self.model()),
+            durability::power_crash_safe(old(self).image(),self.history@,old(self).history@.len() as int,old(self).model(),self.model()),
             self.normalized(), self.is_sorted(),
             done ==> self.model().len() == old(self).model().len() + 1
                 && self.model().contains((key as int, value as int)),
@@ -249,6 +253,13 @@ impl FastNode {
     {
         proof { empty_motion(self.history@,true,key as int); }
         proof { durability::extends_refl(self.history@,self.image()); }
+        proof {
+            self.image_at_count();
+            durability::shape_normal(self.image(), self.count as int);
+            assert(recoverable_image(self.image()));
+            durability::prove_power_crash_safe(
+                self.image(), self.history@, self.history@.len() as int, self.model(), self.model());
+        }
         proof { self.model_elements(); }
         let slots = self.storage.len();
         if value == 0 || value == self.leftmost || self.storage.read_epoch() == u64::MAX
@@ -257,6 +268,8 @@ impl FastNode {
         while i < self.count
             invariant i <= self.count,
                 self.history@ == old(self).history@,
+                durability::power_crash_safe(old(self).image(),self.history@,
+                    old(self).history@.len() as int,old(self).model(),old(self).model()),
                 history_motion(self.history@,old(self).history@.len() as int,true,key as int),
                 self.image() == old(self).image(),
                 durability::extends(old(self).history@,old(self).image(),self.history@,self.image()),
@@ -276,6 +289,8 @@ impl FastNode {
         while pos < self.count && self.key_at(pos) < key
             invariant pos <= self.count,
                 self.history@ == old(self).history@,
+                durability::power_crash_safe(old(self).image(),self.history@,
+                    old(self).history@.len() as int,old(self).model(),old(self).model()),
                 history_motion(self.history@,old(self).history@.len() as int,true,key as int),
                 self.image() == old(self).image(),
                 durability::extends(old(self).history@,old(self).image(),self.history@,self.image()),
@@ -305,7 +320,7 @@ impl FastNode {
         self.insert_at(pos, key, value);
         proof {
             durability::prove_power_crash_safe(
-                self.history@, old(self).history@.len() as int, old_model, self.model());
+                old(self).image(), self.history@, old(self).history@.len() as int, old_model, self.model());
         }
         assert(self.model()[pos as int] == (key as int, value as int));
         assert(self.model().contains(self.model()[pos as int]));
@@ -322,7 +337,7 @@ impl FastNode {
         ensures history_motion(self.history@,old(self).history@.len() as int,false,-1),
             durability::extends(old(self).history@,old(self).image(),self.history@,self.image()),
             durability::old_or_new(self.history@,old(self).history@.len() as int,old(self).model(),self.model()),
-            durability::power_crash_safe(self.history@,old(self).history@.len() as int,old(self).model(),self.model()),
+            durability::power_crash_safe(old(self).image(),self.history@,old(self).history@.len() as int,old(self).model(),self.model()),
             self.normalized(), self.is_sorted(),
             done ==> self.model().len() + 1 == old(self).model().len(),
             done ==> exists |p: int| 0 <= p < old(self).model().len()
@@ -338,12 +353,21 @@ impl FastNode {
     {
         proof { empty_motion(self.history@,false,-1); }
         proof { durability::extends_refl(self.history@,self.image()); }
+        proof {
+            self.image_at_count();
+            durability::shape_normal(self.image(), self.count as int);
+            assert(recoverable_image(self.image()));
+            durability::prove_power_crash_safe(
+                self.image(), self.history@, self.history@.len() as int, self.model(), self.model());
+        }
         proof { self.model_elements(); }
         if self.storage.read_epoch() == u64::MAX { return false; }
         let mut i = 0;
         while i < self.count
             invariant i <= self.count,
                 self.history@ == old(self).history@,
+                durability::power_crash_safe(old(self).image(),self.history@,
+                    old(self).history@.len() as int,old(self).model(),old(self).model()),
                 history_motion(self.history@,old(self).history@.len() as int,false,-1),
                 self.image() == old(self).image(),
                 durability::extends(old(self).history@,old(self).image(),self.history@,self.image()),
@@ -362,7 +386,7 @@ impl FastNode {
                 self.delete_at(i);
                 proof {
                     durability::prove_power_crash_safe(
-                        self.history@, old(self).history@.len() as int, before, self.model());
+                        old(self).image(), self.history@, old(self).history@.len() as int, before, self.model());
                 }
                 assert(exists |p: int| 0 <= p < before.len() && before[p].0 == key
                     && self.model() == before.take(p) + before.skip(p + 1)) by {
@@ -876,6 +900,7 @@ impl FastNode {
             record_motion(bh, h0.len() as int, self.history@.last(), bs, self.image(), true, key as int, limit as int, limit as int, -1);
         }
         proof { durability::safe_step(h0,s0,bh,bs,self.history@.last(),original,target); }
+        self.storage.flush_pending();
 
     }
 
@@ -1133,6 +1158,7 @@ impl FastNode {
             record_motion(bh, h0.len() as int, self.history@.last(), self.image(), bs, false, -1, n as int-1, n as int, -1);
         }
         proof { durability::safe_step(h0,s0,bh,bs,self.history@.last(),original,target); }
+        self.storage.flush_pending();
 
     }
 
@@ -1140,7 +1166,7 @@ impl FastNode {
     /// Logical validity must follow from its FAST history; header validation
     /// alone does not establish this precondition.
     pub fn from_storage(storage: Storage) -> (node: Self)
-        requires storage.inv(), recoverable_image(storage@),
+        requires storage.inv(), storage.clean(), recoverable_image(storage@),
         ensures node.normalized(), node.is_sorted(), node.epoch == 0,
             node.model() == durability::observe(storage@),
     {
@@ -1269,6 +1295,37 @@ impl FastNode {
         }
     }
 
+    fn store_on_line(&mut self, i: usize, key: bool, value: u64)
+        requires old(self).storage_inv(), i < old(self).keys().len(),
+        ensures self.storage_inv(), self.storage.id() == old(self).storage.id(),
+            self.storage.epoch() == old(self).storage.epoch(),
+            self.leftmost == old(self).leftmost, self.count == old(self).count,
+            self.epoch == old(self).epoch,
+            self.image() == durability::store_event(old(self).image(), i as int, key, value as int).after,
+            self.history@ == old(self).history@.push(
+                durability::store_event(old(self).image(), i as int, key, value as int)),
+            durability::extends(old(self).history@, old(self).image(), self.history@, self.image()),
+            self.storage.durable_view() == old(self).storage.durable_view()
+                || self.storage.durable_view() == self.image(),
+    {
+        let ghost before = self.image();
+        let ghost h = self.history@;
+        if let Some(pending) = self.storage.pending_record() {
+            if !self.storage.on_record_line(pending, i) {
+                self.storage.flush_record(pending);
+            }
+        }
+        let ghost durable = self.storage.durable_view();
+        let ghost event = durability::store_event(before, i as int, key, value as int);
+        let ghost permitted = Set::new(|s: Image| s == durable || s == event.after);
+        proof { durability::power_line_store(durable, event); }
+        self.storage.write_word(i, key, value, Ghost(permitted));
+        proof {
+            *self.history.borrow_mut() = h.push(event);
+            durability::extends_one(h, event);
+        }
+    }
+
     fn write_key(&mut self, i: usize, value: u64)
         requires old(self).storage_inv(), i < old(self).keys().len(),
             value == u64::MAX || old(self).ptrs()[i as int+1] != 0,
@@ -1288,21 +1345,8 @@ impl FastNode {
             self.leftmost == old(self).leftmost,
     {
         let ghost before = self.image();
-        let ghost h = self.history@;
-        let ghost event = Store {
-            before, after: durability::set_key(before, i as int, value as int),
-            index: i as int, key: true, value: value as int,
-        };
-        let ghost permitted = Set::new(|s: Image| s == event.before || s == event.after);
-        proof { durability::power_line_store(event); }
-        self.storage.write_key(i, value, Ghost(permitted));
-        assert(durability::same_outside_line(
-            self.storage.durable_view(), self.image(), durability::record_line(i as int)));
-        self.storage.flush_record(i);
-        proof { *self.history.borrow_mut() = h.push(event); }
+        self.store_on_line(i, true, value);
         assert(self.values() =~= old(self).values());
-        proof { durability::extends_one(old(self).history@, Store { before: old(self).image(),
-            after: self.image(), index: i as int, key: true, value: value as int }); }
         proof {
             if null_keys(before) { preserve_null_keys(self.history@.last()); }
         }
@@ -1326,21 +1370,8 @@ impl FastNode {
             self.leftmost == old(self).leftmost,
     {
         let ghost before = self.image();
-        let ghost h = self.history@;
-        let ghost event = Store {
-            before, after: durability::set_value(before, i as int, value as int),
-            index: i as int, key: false, value: value as int,
-        };
-        let ghost permitted = Set::new(|s: Image| s == event.before || s == event.after);
-        proof { durability::power_line_store(event); }
-        self.storage.write_value(i, value, Ghost(permitted));
-        assert(durability::same_outside_line(
-            self.storage.durable_view(), self.image(), durability::record_line(i as int)));
-        self.storage.flush_record(i);
-        proof { *self.history.borrow_mut() = h.push(event); }
+        self.store_on_line(i, false, value);
         assert(self.values() =~= old(self).values().update(i as int,value as int));
-        proof { durability::extends_one(old(self).history@, Store { before: old(self).image(),
-            after: self.image(), index: i as int, key: false, value: value as int }); }
         proof {
             if null_keys(before) { preserve_null_keys(self.history@.last()); }
         }
